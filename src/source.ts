@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ProjectSource, Resource } from './types.js';
 import { ZipReader } from './zip.js';
 
@@ -34,6 +34,41 @@ function normalizeRel(rel: string): string {
   return rel.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+/** True if a resource reference could escape the resource root (".." segments, drive letters, NUL). */
+export function isUnsafeResourcePath(rel: string): boolean {
+  const r = rel.replace(/\\/g, '/');
+  if (r.includes('\0') || /^[a-zA-Z]:/.test(r)) return true;
+  return r.split('/').some((seg) => seg === '..');
+}
+
+function inside(root: string, full: string): boolean {
+  const rel = relative(root, full);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/** Case-sensitive existence check (the file system itself may be case-insensitive). */
+function existsExact(root: string, relPosix: string, wantFile: boolean): boolean {
+  let cur = root;
+  const segs = relPosix.split('/').filter((x) => x !== '' && x !== '.');
+  if (segs.length === 0) return false;
+  for (let i = 0; i < segs.length; i++) {
+    let names: string[];
+    try {
+      names = readdirSync(cur);
+    } catch {
+      return false;
+    }
+    if (!names.includes(segs[i]!)) return false;
+    cur = join(cur, segs[i]!);
+  }
+  try {
+    const st = statSync(cur);
+    return wantFile ? st.isFile() : st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export class DirSource implements ProjectSource {
   readonly kind = 'directory' as const;
   private readonly root: string;
@@ -56,14 +91,16 @@ export class DirSource implements ProjectSource {
     }
     // An unpacked jar or a bare resources folder
     if (existsSync(join(this.root, 'fabric.mod.json'))) this.resourceRoots.push(this.root);
-    this.codeRoots.push(this.root);
+    // The project root only counts as a code root for an unpacked jar
+    if (existsSync(join(this.root, 'fabric.mod.json'))) this.codeRoots.push(this.root);
   }
 
   readResource(rel: string): Resource | undefined {
     const r = normalizeRel(rel);
+    if (isUnsafeResourcePath(r)) return undefined;
     for (const root of this.resourceRoots) {
       const full = join(root, r);
-      if (existsSync(full) && statSync(full).isFile()) {
+      if (inside(root, full) && existsExact(root, r, true)) {
         return { path: posix(relative(this.root, full)), data: readFileSync(full) };
       }
     }
@@ -72,10 +109,8 @@ export class DirSource implements ProjectSource {
 
   hasResource(rel: string): boolean {
     const r = normalizeRel(rel);
-    return this.resourceRoots.some((root) => {
-      const full = join(root, r);
-      return existsSync(full) && statSync(full).isFile();
-    });
+    if (isUnsafeResourcePath(r)) return false;
+    return this.resourceRoots.some((root) => inside(root, join(root, r)) && existsExact(root, r, true));
   }
 
   listResources(prefix: string): string[] {
@@ -92,7 +127,7 @@ export class DirSource implements ProjectSource {
     const rel = name.split('$')[0]!.replace(/\./g, '/').replace(/^\/+/, '');
     for (const root of this.codeRoots) {
       for (const ext of [...CODE_EXTS, '.class']) {
-        if (existsSync(join(root, rel + ext))) return true;
+        if (existsExact(root, rel + ext, true)) return true;
       }
     }
     return false;
@@ -105,12 +140,14 @@ export class JarSource implements ProjectSource {
 
   readResource(rel: string): Resource | undefined {
     const r = normalizeRel(rel);
+    if (isUnsafeResourcePath(r)) return undefined;
     const data = this.zip.read(r);
     return data ? { path: r, data } : undefined;
   }
 
   hasResource(rel: string): boolean {
-    return this.zip.has(normalizeRel(rel));
+    const r = normalizeRel(rel);
+    return !isUnsafeResourcePath(r) && this.zip.has(r);
   }
 
   listResources(prefix: string): string[] {

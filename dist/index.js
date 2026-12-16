@@ -52,6 +52,145 @@ function isObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+// src/source.ts
+import { existsSync, readFileSync, readdirSync, statSync } from "fs";
+import { isAbsolute, join, relative, resolve, sep } from "path";
+var posix = (p) => p.split(sep).join("/");
+var CODE_EXTS = [".java", ".kt", ".scala", ".groovy"];
+function listDirs(dir) {
+  try {
+    return readdirSync(dir).filter((n) => statSync(join(dir, n)).isDirectory()).sort();
+  } catch {
+    return [];
+  }
+}
+function walk(dir, base, out) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names.sort()) {
+    const full = join(dir, n);
+    if (statSync(full).isDirectory()) walk(full, `${base}${n}/`, out);
+    else out.push(`${base}${n}`);
+  }
+}
+function normalizeRel(rel) {
+  return rel.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+function isUnsafeResourcePath(rel) {
+  const r = rel.replace(/\\/g, "/");
+  if (r.includes("\0") || /^[a-zA-Z]:/.test(r)) return true;
+  return r.split("/").some((seg) => seg === "..");
+}
+function inside(root, full) {
+  const rel = relative(root, full);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+function existsExact(root, relPosix, wantFile) {
+  let cur = root;
+  const segs = relPosix.split("/").filter((x) => x !== "" && x !== ".");
+  if (segs.length === 0) return false;
+  for (let i = 0; i < segs.length; i++) {
+    let names;
+    try {
+      names = readdirSync(cur);
+    } catch {
+      return false;
+    }
+    if (!names.includes(segs[i])) return false;
+    cur = join(cur, segs[i]);
+  }
+  try {
+    const st = statSync(cur);
+    return wantFile ? st.isFile() : st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+var DirSource = class {
+  kind = "directory";
+  root;
+  resourceRoots = [];
+  codeRoots = [];
+  constructor(dir) {
+    this.root = resolve(dir);
+    const srcDir = join(this.root, "src");
+    const sets = listDirs(srcDir);
+    sets.sort((a, b) => a === "main" ? -1 : b === "main" ? 1 : a.localeCompare(b));
+    for (const set of sets) {
+      const res = join(srcDir, set, "resources");
+      if (existsSync(res)) this.resourceRoots.push(res);
+      for (const lang of ["java", "kotlin", "scala", "groovy"]) {
+        const code = join(srcDir, set, lang);
+        if (existsSync(code)) this.codeRoots.push(code);
+      }
+    }
+    if (existsSync(join(this.root, "fabric.mod.json"))) this.resourceRoots.push(this.root);
+    if (existsSync(join(this.root, "fabric.mod.json"))) this.codeRoots.push(this.root);
+  }
+  readResource(rel) {
+    const r = normalizeRel(rel);
+    if (isUnsafeResourcePath(r)) return void 0;
+    for (const root of this.resourceRoots) {
+      const full = join(root, r);
+      if (inside(root, full) && existsExact(root, r, true)) {
+        return { path: posix(relative(this.root, full)), data: readFileSync(full) };
+      }
+    }
+    return void 0;
+  }
+  hasResource(rel) {
+    const r = normalizeRel(rel);
+    if (isUnsafeResourcePath(r)) return false;
+    return this.resourceRoots.some((root) => inside(root, join(root, r)) && existsExact(root, r, true));
+  }
+  listResources(prefix) {
+    const out = /* @__PURE__ */ new Set();
+    for (const root of this.resourceRoots) {
+      const files = [];
+      walk(join(root, prefix), `${prefix}/`, files);
+      files.forEach((f) => out.add(f));
+    }
+    return [...out].sort();
+  }
+  hasClass(name) {
+    const rel = name.split("$")[0].replace(/\./g, "/").replace(/^\/+/, "");
+    for (const root of this.codeRoots) {
+      for (const ext of [...CODE_EXTS, ".class"]) {
+        if (existsExact(root, rel + ext, true)) return true;
+      }
+    }
+    return false;
+  }
+};
+var JarSource = class {
+  constructor(zip) {
+    this.zip = zip;
+  }
+  zip;
+  kind = "jar";
+  readResource(rel) {
+    const r = normalizeRel(rel);
+    if (isUnsafeResourcePath(r)) return void 0;
+    const data = this.zip.read(r);
+    return data ? { path: r, data } : void 0;
+  }
+  hasResource(rel) {
+    const r = normalizeRel(rel);
+    return !isUnsafeResourcePath(r) && this.zip.has(r);
+  }
+  listResources(prefix) {
+    const p = `${prefix}/`;
+    return this.zip.names().filter((n) => n.startsWith(p) && !n.endsWith("/"));
+  }
+  hasClass(name) {
+    return this.zip.has(`${name.replace(/\./g, "/").replace(/^\/+/, "")}.class`);
+  }
+};
+
 // src/checks.ts
 var ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 var ENVIRONMENTS = ["*", "client", "server"];
@@ -268,13 +407,19 @@ function checkMixins(ctx, fmj, file) {
       continue;
     }
     seen.add(cfg);
-    checkMixinConfig(ctx, cfg);
+    checkMixinConfig(ctx, cfg, file);
   }
 }
-function checkMixinConfig(ctx, name) {
+function badPath(ctx, what, p, file) {
+  if (!isUnsafeResourcePath(p)) return false;
+  ctx.add("resource-path-invalid", "error", `${what} "${p}" points outside the project resources.`, 'Use a path relative to the resources root without ".." segments or drive letters.', file);
+  return true;
+}
+function checkMixinConfig(ctx, name, fmjFile) {
+  if (badPath(ctx, "Mixin config", name, fmjFile)) return;
   const res = ctx.src.readResource(name);
   if (!res) {
-    ctx.add("mixin-config-missing", "error", `Mixin config "${name}" is referenced but does not exist.`, `Create ${name} next to fabric.mod.json or fix the name.`, "fabric.mod.json");
+    ctx.add("mixin-config-missing", "error", `Mixin config "${name}" is referenced but does not exist.`, `Create ${name} next to fabric.mod.json or fix the name.`, fmjFile);
     return;
   }
   const file = res.path;
@@ -295,7 +440,7 @@ function checkMixinConfig(ctx, name) {
     ctx.add("mixin-compat-level", "error", `Mixin config "${name}" has an invalid "compatibilityLevel".`, 'Use a value such as "JAVA_17" or "JAVA_21".', file);
   }
   const refmap = cfg.refmap;
-  if (ctx.src.kind === "jar" && typeof refmap === "string" && !ctx.src.hasResource(refmap)) {
+  if (ctx.src.kind === "jar" && typeof refmap === "string" && !isUnsafeResourcePath(refmap) && !ctx.src.hasResource(refmap)) {
     ctx.add("mixin-refmap", "warning", `Refmap "${refmap}" of "${name}" is missing from the jar.`, "Make sure the annotation processor ran and the refmap is packaged.", file);
   }
   const listed = /* @__PURE__ */ new Set();
@@ -331,6 +476,7 @@ function checkAccessWidener(ctx, fmj, file) {
     ctx.add("accesswidener-missing", "error", '"accessWidener" must be a file name.', 'Use "accessWidener": "mymod.accesswidener".', file);
     return;
   }
+  if (badPath(ctx, "Access widener", aw, file)) return;
   const res = ctx.src.readResource(aw);
   if (!res) {
     ctx.add("accesswidener-missing", "error", `Access widener "${aw}" does not exist.`, `Create ${aw} or remove "accessWidener".`, file);
@@ -363,6 +509,7 @@ function checkIcon(ctx, fmj, file) {
     return;
   }
   for (const p of paths) {
+    if (badPath(ctx, "Icon", p, file)) continue;
     if (!ctx.src.hasResource(p)) {
       ctx.add("icon-missing", "error", `Icon "${p}" does not exist.`, "Add the file under resources or fix the path.", file);
     }
@@ -421,114 +568,6 @@ function checkLang(ctx) {
   }
 }
 
-// src/source.ts
-import { existsSync, readFileSync, readdirSync, statSync } from "fs";
-import { join, relative, resolve, sep } from "path";
-var posix = (p) => p.split(sep).join("/");
-var CODE_EXTS = [".java", ".kt", ".scala", ".groovy"];
-function listDirs(dir) {
-  try {
-    return readdirSync(dir).filter((n) => statSync(join(dir, n)).isDirectory()).sort();
-  } catch {
-    return [];
-  }
-}
-function walk(dir, base, out) {
-  let names;
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const n of names.sort()) {
-    const full = join(dir, n);
-    if (statSync(full).isDirectory()) walk(full, `${base}${n}/`, out);
-    else out.push(`${base}${n}`);
-  }
-}
-function normalizeRel(rel) {
-  return rel.replace(/\\/g, "/").replace(/^\/+/, "");
-}
-var DirSource = class {
-  kind = "directory";
-  root;
-  resourceRoots = [];
-  codeRoots = [];
-  constructor(dir) {
-    this.root = resolve(dir);
-    const srcDir = join(this.root, "src");
-    const sets = listDirs(srcDir);
-    sets.sort((a, b) => a === "main" ? -1 : b === "main" ? 1 : a.localeCompare(b));
-    for (const set of sets) {
-      const res = join(srcDir, set, "resources");
-      if (existsSync(res)) this.resourceRoots.push(res);
-      for (const lang of ["java", "kotlin", "scala", "groovy"]) {
-        const code = join(srcDir, set, lang);
-        if (existsSync(code)) this.codeRoots.push(code);
-      }
-    }
-    if (existsSync(join(this.root, "fabric.mod.json"))) this.resourceRoots.push(this.root);
-    this.codeRoots.push(this.root);
-  }
-  readResource(rel) {
-    const r = normalizeRel(rel);
-    for (const root of this.resourceRoots) {
-      const full = join(root, r);
-      if (existsSync(full) && statSync(full).isFile()) {
-        return { path: posix(relative(this.root, full)), data: readFileSync(full) };
-      }
-    }
-    return void 0;
-  }
-  hasResource(rel) {
-    const r = normalizeRel(rel);
-    return this.resourceRoots.some((root) => {
-      const full = join(root, r);
-      return existsSync(full) && statSync(full).isFile();
-    });
-  }
-  listResources(prefix) {
-    const out = /* @__PURE__ */ new Set();
-    for (const root of this.resourceRoots) {
-      const files = [];
-      walk(join(root, prefix), `${prefix}/`, files);
-      files.forEach((f) => out.add(f));
-    }
-    return [...out].sort();
-  }
-  hasClass(name) {
-    const rel = name.split("$")[0].replace(/\./g, "/").replace(/^\/+/, "");
-    for (const root of this.codeRoots) {
-      for (const ext of [...CODE_EXTS, ".class"]) {
-        if (existsSync(join(root, rel + ext))) return true;
-      }
-    }
-    return false;
-  }
-};
-var JarSource = class {
-  constructor(zip) {
-    this.zip = zip;
-  }
-  zip;
-  kind = "jar";
-  readResource(rel) {
-    const r = normalizeRel(rel);
-    const data = this.zip.read(r);
-    return data ? { path: r, data } : void 0;
-  }
-  hasResource(rel) {
-    return this.zip.has(normalizeRel(rel));
-  }
-  listResources(prefix) {
-    const p = `${prefix}/`;
-    return this.zip.names().filter((n) => n.startsWith(p) && !n.endsWith("/"));
-  }
-  hasClass(name) {
-    return this.zip.has(`${name.replace(/\./g, "/").replace(/^\/+/, "")}.class`);
-  }
-};
-
 // src/zip.ts
 import { inflateRawSync } from "zlib";
 var ZipError = class extends Error {
@@ -537,14 +576,21 @@ var ZipError = class extends Error {
     this.name = "ZipError";
   }
 };
-var MAX_ENTRY_BYTES = 256 * 1024 * 1024;
+var MAX_ENTRY_BYTES = 32 * 1024 * 1024;
+var MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+var MAX_ENTRIES = 2e4;
 var ZipReader = class {
   constructor(buf) {
     this.buf = buf;
-    this.parse();
+    try {
+      this.parse();
+    } catch (e) {
+      throw e instanceof ZipError ? e : new ZipError("corrupt zip structure");
+    }
   }
   buf;
   entries = /* @__PURE__ */ new Map();
+  inflated = 0;
   parse() {
     const buf = this.buf;
     const min = Math.max(0, buf.length - 22 - 65535);
@@ -562,6 +608,7 @@ var ZipReader = class {
     if (count === 65535 || cdSize === 4294967295 || cdOffset === 4294967295) {
       throw new ZipError("zip64 archives are not supported");
     }
+    if (count > MAX_ENTRIES) throw new ZipError(`too many entries (${count})`);
     let p = cdOffset;
     for (let i = 0; i < count; i++) {
       if (p + 46 > buf.length || buf.readUInt32LE(p) !== 33639248) {
@@ -587,6 +634,13 @@ var ZipReader = class {
   }
   /** Returns the uncompressed bytes of an entry, or undefined if it does not exist. */
   read(name) {
+    try {
+      return this.readEntry(name);
+    } catch (err) {
+      throw err instanceof ZipError ? err : new ZipError(`cannot read ${name}`);
+    }
+  }
+  readEntry(name) {
     const e = this.entries.get(name);
     if (!e) return void 0;
     const buf = this.buf;
@@ -595,15 +649,21 @@ var ZipReader = class {
     }
     const start = e.offset + 30 + buf.readUInt16LE(e.offset + 26) + buf.readUInt16LE(e.offset + 28);
     const raw = buf.subarray(start, start + e.compressedSize);
-    if (e.method === 0) return Buffer.from(raw);
+    if (e.method === 0) return this.account(name, Buffer.from(raw));
     if (e.method === 8) {
       try {
-        return inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES });
+        return this.account(name, inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES }));
       } catch {
         throw new ZipError(`cannot inflate ${name}`);
       }
     }
     throw new ZipError(`unsupported compression method ${e.method} for ${name}`);
+  }
+  account(name, data) {
+    if (data.length > MAX_ENTRY_BYTES) throw new ZipError(`${name} is too large`);
+    this.inflated += data.length;
+    if (this.inflated > MAX_TOTAL_BYTES) throw new ZipError("archive expands to too much data");
+    return data;
   }
 };
 
@@ -630,12 +690,12 @@ function lint(target, opts = {}) {
   try {
     return lintSource(new JarSource(new ZipReader(readFileSync2(target))), target, opts);
   } catch (e) {
-    if (e instanceof ZipError) {
+    {
+      const msg = e instanceof ZipError ? e.message : "file could not be read";
       return finish(target, "jar", [
-        { id: "jar-unreadable", severity: "error", message: `Cannot read "${target}" as a jar: ${e.message}.`, hint: "Make sure the file is a complete, unencrypted .jar built by Gradle." }
+        { id: "jar-unreadable", severity: "error", message: `Cannot read "${target}" as a jar: ${msg}.`, hint: "Make sure the file is a complete, unencrypted .jar built by Gradle." }
       ], opts);
     }
-    throw e;
   }
 }
 

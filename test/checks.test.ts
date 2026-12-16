@@ -276,3 +276,32 @@ describe('targets', () => {
     expect(r.counts).toEqual({ error: 1, warning: 1, info: 1 });
   });
 });
+
+describe('hardening', () => {
+  it('rejects resource paths that escape the project', () => {
+    const d = project({ [FMJ]: fmj({ icon: '../../icon.png', accessWidener: '../../secret.txt', mixins: ['../../x.json'] }) });
+    const r = lint(d).diagnostics.filter((x) => x.id === 'resource-path-invalid');
+    expect(r).toHaveLength(3);
+    expect(lint(d).diagnostics.some((x) => x.id === 'accesswidener-header')).toBe(false);
+  });
+  it('mixin-config-missing points at the real fabric.mod.json', () => {
+    const r = lint(project({ [MIX]: null })).diagnostics[0]!;
+    expect(r.file).toBe('src/main/resources/fabric.mod.json');
+  });
+  it('matches class names case-exactly', () => {
+    const f = fmj({ entrypoints: { main: ['com.example.examplemod'] } });
+    expect(ids(project({ [FMJ]: f }))).toContain('entrypoint-class-missing');
+  });
+  it('ignores stray sources in the project root', () => {
+    const f = fmj({ entrypoints: { main: ['com.example.Stray'] } });
+    const d = project({ [FMJ]: f, 'com/example/Stray.java': 'x' });
+    expect(ids(d)).toContain('entrypoint-class-missing');
+  });
+  it('reports a corrupt zip as jar-unreadable instead of throwing', () => {
+    const f = join(tmp(), 'bad.jar');
+    const z = createZip({ 'fabric.mod.json': '{}' });
+    z.writeUInt32LE(0xfffffff0, z.length - 22 + 16);
+    writeFileSync(f, z);
+    expect(lint(f).diagnostics.map((x) => x.id)).toEqual(['jar-unreadable']);
+  });
+});

@@ -88,12 +88,15 @@ declare class ZipError extends Error {
 declare class ZipReader {
     private readonly buf;
     private readonly entries;
+    private inflated;
     constructor(buf: Buffer);
     private parse;
     names(): string[];
     has(name: string): boolean;
     /** Returns the uncompressed bytes of an entry, or undefined if it does not exist. */
     read(name: string): Buffer | undefined;
+    private readEntry;
+    private account;
 }
 
 declare class DirSource implements ProjectSource {

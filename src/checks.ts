@@ -1,4 +1,5 @@
 import { isObject, parseJson } from './json.js';
+import { isUnsafeResourcePath } from './source.js';
 import type { Diagnostic, ProjectSource, Severity } from './types.js';
 
 export const ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
@@ -242,14 +243,21 @@ function checkMixins(ctx: CheckContext, fmj: Record<string, unknown>, file: stri
       continue;
     }
     seen.add(cfg);
-    checkMixinConfig(ctx, cfg);
+    checkMixinConfig(ctx, cfg, file);
   }
 }
 
-function checkMixinConfig(ctx: CheckContext, name: string): void {
+function badPath(ctx: CheckContext, what: string, p: string, file: string): boolean {
+  if (!isUnsafeResourcePath(p)) return false;
+  ctx.add('resource-path-invalid', 'error', `${what} "${p}" points outside the project resources.`, 'Use a path relative to the resources root without ".." segments or drive letters.', file);
+  return true;
+}
+
+function checkMixinConfig(ctx: CheckContext, name: string, fmjFile: string): void {
+  if (badPath(ctx, 'Mixin config', name, fmjFile)) return;
   const res = ctx.src.readResource(name);
   if (!res) {
-    ctx.add('mixin-config-missing', 'error', `Mixin config "${name}" is referenced but does not exist.`, `Create ${name} next to fabric.mod.json or fix the name.`, 'fabric.mod.json');
+    ctx.add('mixin-config-missing', 'error', `Mixin config "${name}" is referenced but does not exist.`, `Create ${name} next to fabric.mod.json or fix the name.`, fmjFile);
     return;
   }
   const file = res.path;
@@ -270,7 +278,7 @@ function checkMixinConfig(ctx: CheckContext, name: string): void {
     ctx.add('mixin-compat-level', 'error', `Mixin config "${name}" has an invalid "compatibilityLevel".`, 'Use a value such as "JAVA_17" or "JAVA_21".', file);
   }
   const refmap = cfg.refmap;
-  if (ctx.src.kind === 'jar' && typeof refmap === 'string' && !ctx.src.hasResource(refmap)) {
+  if (ctx.src.kind === 'jar' && typeof refmap === 'string' && !isUnsafeResourcePath(refmap) && !ctx.src.hasResource(refmap)) {
     ctx.add('mixin-refmap', 'warning', `Refmap "${refmap}" of "${name}" is missing from the jar.`, 'Make sure the annotation processor ran and the refmap is packaged.', file);
   }
   const listed = new Set<string>();
@@ -307,6 +315,7 @@ function checkAccessWidener(ctx: CheckContext, fmj: Record<string, unknown>, fil
     ctx.add('accesswidener-missing', 'error', '"accessWidener" must be a file name.', 'Use "accessWidener": "mymod.accesswidener".', file);
     return;
   }
+  if (badPath(ctx, 'Access widener', aw, file)) return;
   const res = ctx.src.readResource(aw);
   if (!res) {
     ctx.add('accesswidener-missing', 'error', `Access widener "${aw}" does not exist.`, `Create ${aw} or remove "accessWidener".`, file);
@@ -343,6 +352,7 @@ function checkIcon(ctx: CheckContext, fmj: Record<string, unknown>, file: string
     return;
   }
   for (const p of paths) {
+    if (badPath(ctx, 'Icon', p, file)) continue;
     if (!ctx.src.hasResource(p)) {
       ctx.add('icon-missing', 'error', `Icon "${p}" does not exist.`, 'Add the file under resources or fix the path.', file);
     }

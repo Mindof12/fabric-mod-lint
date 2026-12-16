@@ -15,14 +15,22 @@ interface Entry {
   offset: number;
 }
 
-const MAX_ENTRY_BYTES = 256 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+const MAX_ENTRIES = 20000;
 
 /** Minimal read-only zip reader (stored and deflate entries, no zip64, no encryption). */
 export class ZipReader {
   private readonly entries = new Map<string, Entry>();
 
+  private inflated = 0;
+
   constructor(private readonly buf: Buffer) {
-    this.parse();
+    try {
+      this.parse();
+    } catch (e) {
+      throw e instanceof ZipError ? e : new ZipError('corrupt zip structure');
+    }
   }
 
   private parse(): void {
@@ -42,6 +50,7 @@ export class ZipReader {
     if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
       throw new ZipError('zip64 archives are not supported');
     }
+    if (count > MAX_ENTRIES) throw new ZipError(`too many entries (${count})`);
     let p = cdOffset;
     for (let i = 0; i < count; i++) {
       if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
@@ -70,6 +79,14 @@ export class ZipReader {
 
   /** Returns the uncompressed bytes of an entry, or undefined if it does not exist. */
   read(name: string): Buffer | undefined {
+    try {
+      return this.readEntry(name);
+    } catch (err) {
+      throw err instanceof ZipError ? err : new ZipError(`cannot read ${name}`);
+    }
+  }
+
+  private readEntry(name: string): Buffer | undefined {
     const e = this.entries.get(name);
     if (!e) return undefined;
     const buf = this.buf;
@@ -78,14 +95,21 @@ export class ZipReader {
     }
     const start = e.offset + 30 + buf.readUInt16LE(e.offset + 26) + buf.readUInt16LE(e.offset + 28);
     const raw = buf.subarray(start, start + e.compressedSize);
-    if (e.method === 0) return Buffer.from(raw);
+    if (e.method === 0) return this.account(name, Buffer.from(raw));
     if (e.method === 8) {
       try {
-        return inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES });
+        return this.account(name, inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES }));
       } catch {
         throw new ZipError(`cannot inflate ${name}`);
       }
     }
     throw new ZipError(`unsupported compression method ${e.method} for ${name}`);
+  }
+
+  private account(name: string, data: Buffer): Buffer {
+    if (data.length > MAX_ENTRY_BYTES) throw new ZipError(`${name} is too large`);
+    this.inflated += data.length;
+    if (this.inflated > MAX_TOTAL_BYTES) throw new ZipError('archive expands to too much data');
+    return data;
   }
 }

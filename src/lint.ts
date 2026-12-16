@@ -30,11 +30,11 @@ export function lint(target: string, opts: LintOptions = {}): LintResult {
   try {
     return lintSource(new JarSource(new ZipReader(readFileSync(target))), target, opts);
   } catch (e) {
-    if (e instanceof ZipError) {
+    {
+      const msg = e instanceof ZipError ? e.message : 'file could not be read';
       return finish(target, 'jar', [
-        { id: 'jar-unreadable', severity: 'error', message: `Cannot read "${target}" as a jar: ${e.message}.`, hint: 'Make sure the file is a complete, unencrypted .jar built by Gradle.' },
+        { id: 'jar-unreadable', severity: 'error', message: `Cannot read "${target}" as a jar: ${msg}.`, hint: 'Make sure the file is a complete, unencrypted .jar built by Gradle.' },
       ], opts);
     }
-    throw e;
   }
 }

@@ -115,9 +115,15 @@ Exports: `lint`, `lintSource`, `runChecks`, `run`, `runAction`, `formatText`, `f
 | `dependency-predicate` | error | invalid version predicate |
 | `jar-nested-missing` | error | `jars` entry not in the jar |
 | `lang-parse` | error | a `lang/*.json` file does not parse |
+| `resource-path-invalid` | error | mixin config, icon or access widener path escapes the resources |
 | `target-missing`, `jar-unreadable` | error | path missing / not a readable jar |
 
 ## Limitations
+
+- Version predicate validation approximates Fabric Loader's semver rules; it has not been verified against the loader's own parser, so please report false positives.
+- In a project folder, entrypoint and mixin classes are matched by exact-case source file name; inner classes (`Outer$Inner`) match their outer source file, while in a jar the exact `Outer$Inner.class` must exist.
+- Resource references containing `..` segments or drive letters are reported as errors and never read.
+- Jars are bounded (32 MiB per entry, 256 MiB total, 20000 entries) to avoid zip bombs.
 
 - Class checks in source folders match files by name (`.java`, `.kt`, `.scala`, `.groovy` under `src/*/<language>`), so generated classes, Kotlin top-level file classes and similar cases are not recognised there. Lint the built jar for an exact answer. Entrypoints with a non-default adapter only warn in source folders.
 - Jar reading supports stored and deflate entries; zip64 and encrypted archives are not supported.
