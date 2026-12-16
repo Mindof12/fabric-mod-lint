@@ -1,0 +1,18 @@
+name: Fabric Mod Lint
+description: Lint a Fabric mod project folder or built jar (fabric.mod.json, entrypoints, mixins, access wideners, icons, dependencies).
+author: Mindof12
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  path:
+    description: Project folder or .jar to lint. Several paths may be given, one per line.
+    required: false
+    default: '.'
+  fail-on-warnings:
+    description: Fail the step when warnings are reported (not only errors).
+    required: false
+    default: 'false'
+runs:
+  using: node20
+  main: dist/action.js
